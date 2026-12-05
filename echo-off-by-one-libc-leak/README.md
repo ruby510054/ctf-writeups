@@ -2,36 +2,65 @@
 
 **Competition:** srdnlen CTF
 **Category:** Pwn
-**Techniques:** Off-by-one buffer overflow, progressive stack-frame leaking, PIE/canary/libc defeat without a `pop rdi` gadget, Intel CET (SHSTK/IBT) compatible ROP
+**Techniques:** Off-by-one buffer overflow, progressive stack leaking, canary and libc leaks without a `pop rdi` gadget in the binary, ROP against a CET-marked (but not CET-enforced) binary
 
 ## Target
 
-A tiny "echo" service: it reads up to `local_18` (initially `0x40 = 64`) bytes into a 64-byte stack buffer one byte at a time, then `puts()`s whatever it read. Protections are about as tight as a stack-based pwn challenge gets: Full RELRO (GOT is read-only), stack canary, NX, PIE, and Intel CET (Shadow Stack + Indirect Branch Tracking).
+A tiny "echo" service: it reads into a 64-byte stack buffer one byte at a time, then `puts()`s it. Protections: Full RELRO, canary, NX, PIE, and an ELF marked for Intel CET (SHSTK + IBT). The marking alone enforces nothing: glibc 2.39 on Ubuntu 24.04 doesn't enable user-space shadow stacks by default.
 
 ## Vulnerability
 
-`read_stdin()`'s stop condition is `local_18 >= counter`, checked *after* each byte is stored — so when `counter` reaches `local_18` it still reads one more byte before stopping. That 65th byte lands exactly on `local_18` itself, one byte past the 64-byte buffer. Overwriting it lets you raise the read limit for the *next* round, and repeating this across rounds walks the readable/writable window forward through the stack: padding, then the canary, then the saved RBP, then the return address, one controlled step at a time. Because a natural stop (hitting the byte-count limit) never writes the terminating `\x00` that a `\n`-triggered stop would, `puts()` keeps printing straight through whatever comes next on the stack — turning the overflow into a leak primitive for free.
+`read_stdin(buf, limit)` keeps reading while `i <= limit`, so it reads `limit + 1` bytes. `limit` (`local_18` in Ghidra) sits right after the buffer at `buf[0x40]` and is reloaded every round, so the 65th byte sets how far the *next* round may write. Round by round, this walks the write window down the stack.
 
-Six rounds of this get you, in order: the off-by-one activation, a clean non-zero padding fill (so `puts` doesn't stop early on stack garbage), the canary, the saved RBP, the PIE-relative return address, and enough room to send a much larger payload later.
+A read that stops because it's full writes no terminating `\0` (only a `\n` gets replaced by one), so `puts()` prints past the buffer. That makes the overflow a leak as well.
 
 ## Dead End: Fake RBP Into the GOT
 
-To leak libc without a `pop rdi` gadget (there isn't one in this binary), the first working idea was to abuse the exact instruction sequence at `echo+0x69` — `lea rax, [rbp-0x50]; mov rdi, rax; call puts` — by overwriting the saved RBP with a **fake** value: `puts_got + 0x50`. That makes `rbp - 0x50` land exactly on `puts@GOT`, so the forged return into `echo+0x69` executes `puts(puts@GOT)` and leaks the real libc address of `puts`. This part worked immediately.
+The binary has no `pop rdi` gadget. The first idea was to overwrite the saved RBP with `puts@GOT + 0x50` and return to `lea rax, [rbp-0x50]; mov rdi, rax; call puts` inside `echo`, which leaks `puts`' libc address. That worked, but the next round's buffer (`rbp-0x50`) was then inside the GOT, which Full RELRO makes read-only, so the next `read` crashed. `debug_log.md` has the details and the variations tried (stack pivot, SROP, ret2dl-resolve, format string).
 
-The problem showed up right after: with the frame's RBP now pointing into the GOT, the *next* round's buffer (`rbp - 0x50` again) also points into the GOT — which Full RELRO makes read-only. Any further byte written by `read_stdin()` (even just the natural loop reading the next round's input) SIGSEGVs immediately, because it's trying to write into read-only memory. Leaking libc this way permanently traps the process in a GOT-backed frame with no way to send a second-stage payload — confirmed by checking the actual GOT layout (`puts_got + 0x40`, where `local_18` would live, is `0`, which independently explains why the loop can't take more input either way). `debug_log.md` walks through this dead end and the half-dozen variations tried before abandoning it (stack-pivoting, SROP, ret2dl-resolve, format-string — none panned out with what this binary offers).
+## Breakthrough: Leak Through `main`'s Frame
 
-## Breakthrough: Leak Through `main`'s Own Frame Instead
+Pushing the window past `echo`'s return address reaches `main`'s own return address, `__libc_start_call_main+128`. Leaking it gives libc without touching the GOT, and the stack stays writable for the final payload.
 
-The fix was to stop trying to leak libc through the GOT at all. By continuing to push the off-by-one window forward — past `echo`'s own return address into the caller's (`main`'s) stack frame — one of `main`'s local stack slots turns out to hold `__libc_start_call_main+128`, a real libc code address, sitting in plain, writable stack memory. Leaking that instead sidesteps the GOT entirely: the frame stays on the stack, still fully writable, so a second overflow in the very same connection is no longer a problem.
-
-With libc's base address known, the final round overwrites the return address slot directly with a `ret; pop rdi; ret; system` ROP chain (CET-compatible — no indirect-branch violations, since every transfer is a `ret`) pointing at `"/bin/sh"`, giving a shell in a single additional round.
+**A note on CET:** the final chain works only because shadow stacks weren't enforced. SHSTK checks every `ret`, so the first `ret` into the chain would fault. IBT only checks indirect `call`/`jmp`, so it doesn't matter here.
 
 ## Exploitation Summary
 
-1. Off-by-one activates (`local_18`: `0x40 → 0x80`).
-2. Pad the gap with non-zero bytes so later leaks aren't cut short by stack garbage.
-3–5. Leak the canary, saved RBP, and PIE-relative return address, one stack qword at a time, restoring the single byte each round overwrites to trigger its own stop condition.
-6. Extend `local_18` again and leak `__libc_start_call_main+128` out of `main`'s frame → compute the libc base.
-7. Overwrite canary (correct value) + saved RBP + a `pop rdi; ret; system("/bin/sh")` chain in the return-address slot → shell.
+Offsets from `buf` (`echo`'s `rbp - 0x50`):
 
-See `exploit.py` for the full, working implementation (retries automatically on any ASLR-dependent leak that comes back short or contains a stray `\n`), and `debug_log.md` for the real-time debugging notes from the dead-end attempt, kept as-is because the wrong turn is as informative as the fix.
+```
+[0x00:0x40] buf          [0x48] canary (low byte \x00)   [0x58] echo ret (main+0x59)
+[0x40]      limit        [0x50] saved rbp                [0x78] __libc_start_call_main+128
+```
+
+The screenshots show the stack after each round of one run. They're cropped to `echo`'s frame plus the start of `main`'s, with a `buf+0xNN` column added. From `buf+0x60` on, the debugger's `rbp-…` labels are relative to `main`'s `rbp`.
+
+### Round 1: raise the limit
+
+The 65th byte sets `limit` to `0x48`. The padding after it is still `\x00`, so `puts` stops there.
+
+![Round 1](img/round1-limit.png)
+
+### Round 2: leak the canary
+
+Write exactly `0x49` bytes: `limit = 0x77` for the next round, non-zero padding, and `\x01` over the canary's `\x00` low byte. `puts` then prints `canary[1:8]`. Round 4 writes the real canary back.
+
+![Round 2](img/round2-canary.png)
+
+### Round 3: leak libc
+
+Write `0x78` non-zero bytes. `puts` runs on into `libc+0x2a1ca`. The exploit also checks that `puts`' `\n` comes right after the 6 leaked bytes: a `\x00` inside the leak would cut it short and still pass the low-12-bit check.
+
+![Round 3](img/round3-libc.png)
+
+### Round 4: ROP
+
+`buf[0] = \x00` ends the loop, the real canary goes back, the saved rbp can be junk, and `ret` → `pop rdi` → `"/bin/sh"` → `system` fills `0x58..0x78` exactly. The first `ret` only aligns the stack for `system`.
+
+![Round 4](img/round4-rop.png)
+
+### Why there's no PIE or saved-rbp leak
+
+The first version took 7 rounds and also leaked the saved rbp and the PIE base. The chain uses only libc gadgets and never returns to `main`, so neither is needed. Both are kept in `exploit.py` as commented-out code.
+
+`exploit.py` retries whenever a leak contains `\x00` or the payload contains `\n`.
