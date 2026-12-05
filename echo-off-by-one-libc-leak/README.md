@@ -1,12 +1,12 @@
-# echo — Off-by-One Leak Chain Through a Full-RELRO/CET Binary
+# echo — Off-by-One Leak Chain Through a Full-RELRO Binary
 
 **Competition:** srdnlen CTF
 **Category:** Pwn
-**Techniques:** Off-by-one buffer overflow, progressive stack leaking, canary and libc leaks without a `pop rdi` gadget in the binary, ROP against a CET-marked (but not CET-enforced) binary
+**Techniques:** Off-by-one buffer overflow, progressive stack leaking, canary and libc leaks without a `pop rdi` gadget in the binary, libc ROP
 
 ## Target
 
-A tiny "echo" service: it reads into a 64-byte stack buffer one byte at a time, then `puts()`s it. Protections: Full RELRO, canary, NX, PIE, and an ELF marked for Intel CET (SHSTK + IBT). The marking alone enforces nothing: glibc 2.39 on Ubuntu 24.04 doesn't enable user-space shadow stacks by default.
+A tiny "echo" service: it reads into a 64-byte stack buffer one byte at a time, then `puts()`s it. Protections: Full RELRO, canary, NX, PIE.
 
 ## Vulnerability
 
@@ -21,8 +21,6 @@ The binary has no `pop rdi` gadget. The first idea was to overwrite the saved RB
 ## Breakthrough: Leak Through `main`'s Frame
 
 Pushing the window past `echo`'s return address reaches `main`'s own return address, `__libc_start_call_main+128`. Leaking it gives libc without touching the GOT, and the stack stays writable for the final payload.
-
-**A note on CET:** the final chain works only because shadow stacks weren't enforced. SHSTK checks every `ret`, so the first `ret` into the chain would fault. IBT only checks indirect `call`/`jmp`, so it doesn't matter here.
 
 ## Exploitation Summary
 
