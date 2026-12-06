@@ -2,34 +2,72 @@
 
 **Competition:** undutmaning CTF
 **Category:** Pwn
-**Techniques:** Array-index-controlled out-of-bounds write, IEEE-754 bit-pattern encoding, ret2win
+**Techniques:** Unbounded array write, overwriting the loop counter to skip the canary, IEEE-754 bit-pattern encoding, ret2win
 
 ## Target
 
-The binary reads a sequence of floating-point numbers from stdin into a fixed-size stack array and stops on an empty line. Each value is stored at `array[counter]`, and `counter` is itself derived from user-controlled state rather than being a simple, safely-bounded loop index.
+`main` reads lines with `fgets`, parses each with `strtod`, and stores it as a `float` on the stack until it gets an empty line. Then it prints every stored value. The prompts are in Swedish: it asks for your measurements to fit you a life vest (*flytväst*, a pun on float), then prints them back as "your vest". A `print_flag()` function at `0x4012b6` reads and prints the flag, but nothing ever calls it. Protections: canary and NX, no PIE.
 
 ## Vulnerability
 
-By tracing the stack layout in GDB (`offset_calc.py`), the array, the loop counter, the stack canary, and the saved return address all sit at fixed, computable offsets from the array's base address, in the pattern `write_addr = array_base + (counter + 8) * 4`. Because `counter` itself can be set to an attacker-chosen value through one of the earlier float inputs, this turns a normal-looking "store a float at index counter" into an arbitrary 4-byte write at `array_base + 4 * (counter + 8)` — including past the end of the array, directly into the canary, the saved RBP, or the return address.
+Each value is stored at `rbp - 0x20 + counter * 4`, and `counter` just increments with no bounds check. Laid out by index:
 
-The catch is that every value sent to the program is parsed as an IEEE-754 float, not a raw integer or pointer. To land specific bytes at the return-address slot, the exploit needs to send inputs whose **bit pattern**, when interpreted as a `float`, spells out the address it wants written — not send the address as a number.
+| index | address | contents |
+|---|---|---|
+| 0–3 | `rbp-0x20 … rbp-0x14` | the float array |
+| **4** | **`rbp-0x10`** | **`counter` itself** |
+| 5 | `rbp-0x0c` | padding |
+| 6–7 | `rbp-0x08` | canary |
+| 8–9 | `rbp` | saved rbp |
+| 10–11 | `rbp+0x08` | return address |
+
+Writing past the array would normally run into the canary first. But the 5th value lands on `counter` itself, so it can set the index of the next write. Jumping straight to index 10 skips the canary and saved rbp, so the canary check still passes.
+
+`offset_calc.py` derives these indices from addresses observed in GDB.
+
+## Writing Exact Bits Through a Float
+
+Every input goes through `strtod` (to a double) and then `cvtsd2ss` (to a float). To store a given 32-bit value, send the float whose bit pattern is that value:
+
+```python
+struct.unpack('<f', struct.pack('<I', bits))[0]
+```
+
+| bits wanted | string sent |
+|---|---|
+| `0x00000009` | `1.2611686178923354e-44` |
+| `0x004012b6` | `5.884183973755553e-39` |
+| `0x00000000` | `0.0` |
+
+Both non-zero values are denormal floats (all exponent bits zero). Python's `repr` gives a string that parses back to exactly the same value, and both conversions keep it exact, so the bits arrive unchanged. This would be less reliable for a bit pattern that is a NaN (all exponent bits set), since converting a signaling NaN can change it. Small non-PIE code addresses like `0x4012b6` are never NaNs.
 
 ## Exploitation
 
-`int_to_float()` does exactly that conversion: it packs a 32-bit integer and reinterprets those same 4 bytes as a `float`, so sending that float causes the program's own float-parsing/storage path to write back the original integer bits, untouched, into the target stack slot.
+| input | index written | effect |
+|---|---|---|
+| `1.1`, `2.2`, `3.3`, `4.4` | 0–3 | filler |
+| bits `9` | 4 (`counter`) | `counter = 9`, then `counter++` makes it 10 |
+| bits `0x4012b6` | 10 | return address, low half → `print_flag` |
+| `0.0` | 11 | return address, high half → 0 |
+| empty line | — | loop ends, the canary is intact, `main` returns into `print_flag` |
 
-1. Four throwaway inputs (`1.1`, `2.2`, `3.3`, `4.4`) fill the array's safe region.
-2. A fifth input sets `counter = 9` — computed via `offset_calc.py` to be the index whose target write address is the low 32 bits of the return-address slot.
-3. A sixth input is `int_to_float(print_flag_address)` — its bit pattern is the address of `print_flag` (`0x004012b6`), so writing it overwrites the return address's low half with a valid code pointer.
-4. A seventh input is `0.0` (whose bit pattern is all zero) to clear the return address's high 32 bits, since the target is a small, non-PIE address.
-5. An empty line ends the input loop, the function returns, and control lands on `print_flag` instead of the caller.
+The value sent at index 4 is 9, not 10, because `counter` is incremented after every store.
+
+The stack right before `main` returns, from one run:
+
+![Stack before main returns](img/stack-before-ret.png)
+
+Index 5 still holds leftover stack data and indices 6–9 were never written, so the canary is intact. `counter` ends at 12 after the writes to 10 and 11.
+
+The print loop after the input loop runs up to `counter`, so it also prints the canary and saved rbp as floats. That's a free leak, but this exploit doesn't need it.
 
 ## Key Takeaways
 
-Type-level "safety" (the program only ever accepts floating-point numbers) doesn't stop a write primitive from being arbitrary — the exploit doesn't need the program to accept raw bytes or integers, only a way to steer the bit pattern of an accepted value. Reasoning about the exploit in terms of "which bits do I need at this address" rather than "which value do I need" is what makes bridging a floating-point-only interface into a classic ret2win possible.
+A float-only interface doesn't limit which bits can be written; only the encoding changes. And a counter stored inside the range it indexes is part of the write primitive: overwriting it turned a linear overflow, which would hit the canary first, into a write that jumps over it.
 
 ---
 
 Files in this folder:
-- `offset_calc.py` — derives the `counter` value needed to target the canary, saved RBP, or either half of the return address, from GDB-observed stack addresses.
-- `exploit.py` — the exploit run against the live remote instance (`undutmaning-flytvast.chals.io`), redirecting execution into `print_flag`.
+- `exploit.py` — the exploit. It runs against the original remote by default, against `./flytvast` with `LOCAL`, or against `HOST=… PORT=…`.
+- `img/stack-before-ret.png` — annotated GDB stack view from a run of the exploit.
+- `offset_calc.py` — computes the index needed to reach the counter, canary, or either half of the return address from GDB-observed addresses.
